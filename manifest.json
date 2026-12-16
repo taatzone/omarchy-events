@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.taatzone.events",
+  "name": "Events",
+  "version": "1.0.0",
+  "author": "taatzone",
+  "license": "MIT",
+  "description": "Birthdays, anniversaries, meetings and reminders in the bar, with the next one coming up, synced to your iPhone and Mac through iCloud Calendar (or any CalDAV calendar)",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "Events",
+    "description": "Birthdays, meetings and reminders, synced to your calendar",
+    "category": "Productivity",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

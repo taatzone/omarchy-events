@@ -1,0 +1,655 @@
+#!/usr/bin/env python3
+"""Put Omarchy Events into a CalDAV calendar: iCloud (iPhone, iPad and Mac
+Calendar), or any other CalDAV server such as Fastmail or Nextcloud.
+
+  omarchy-events-caldav setup                 connect a calendar (interactive)
+  omarchy-events-caldav sync <events.json>    push the events, print one JSON line
+  omarchy-events-caldav status                print one JSON line
+  omarchy-events-caldav disconnect            forget the calendar and password
+
+Sync is one way: the events file is the source of truth. Each event becomes
+one calendar event, <id>.ics, with an alarm, and is written again only when it
+changes; an event deleted from the file is deleted from the calendar. Events
+already in the calendar that this script didn't write are never touched.
+
+The password (for iCloud, an app-specific password) is kept in the desktop
+keyring through `secret-tool`, never in a file. Only HTTPS is used, except to
+localhost. Standard library only.
+"""
+
+import base64
+import datetime
+import fcntl
+import getpass
+import hashlib
+import json
+import os
+import re
+import socket
+import ssl
+import subprocess
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
+
+APP = "omarchy-events"
+ICLOUD = "https://caldav.icloud.com/"
+MAX_RESPONSE = 5 * 1024 * 1024
+MAX_FILE = 1_000_000
+MAX_ITEMS = 200
+MAX_TITLE = 80
+NO_YEAR = 1604
+TIMEOUT = 20
+KINDS = ("birthday", "anniversary", "meeting", "reminder")
+REPEATS = ("none", "year", "month", "week")
+ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+NS = {"d": "DAV:", "c": "urn:ietf:params:xml:ns:caldav"}
+USER_AGENT = "omarchy-events/1.0"
+
+
+# ---- Paths
+
+def _xdg(var, default):
+    value = os.environ.get(var, "")
+    if not value.startswith("/"):
+        value = os.path.join(os.path.expanduser("~"), default)
+    return os.path.join(value, APP)
+
+
+CONFIG_DIR = _xdg("XDG_CONFIG_HOME", ".config")
+STATE_DIR = _xdg("XDG_STATE_HOME", ".local/state")
+CONFIG_FILE = os.path.join(CONFIG_DIR, "caldav.json")
+STATE_FILE = os.path.join(STATE_DIR, "sync.json")
+LOCK_FILE = os.path.join(STATE_DIR, "sync.lock")
+
+
+def emit(**fields):
+    print(json.dumps(fields, ensure_ascii=False), flush=True)
+
+
+def read_json(path, default):
+    try:
+        with open(path, "rb") as f:
+            data = f.read(MAX_FILE + 1)
+        if len(data) > MAX_FILE:
+            return default
+        return json.loads(data.decode("utf-8"))
+    except (OSError, ValueError):
+        return default
+
+
+def write_json(path, data, mode=0o600):
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    tmp = path + ".tmp-%d" % os.getpid()
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+        f.write("\n")
+    os.replace(tmp, path)
+
+
+def load_config():
+    cfg = read_json(CONFIG_FILE, None)
+    if not isinstance(cfg, dict):
+        return None
+    for key in ("calendar_url", "username", "calendar_name"):
+        if not isinstance(cfg.get(key), str) or not cfg[key]:
+            return None
+    if not url_allowed(cfg["calendar_url"]):
+        return None
+    return cfg
+
+
+def url_allowed(url):
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except ValueError:
+        return False
+    if parts.scheme == "https" and parts.hostname:
+        return True
+    return parts.scheme == "http" and parts.hostname in ("localhost", "127.0.0.1", "::1")
+
+
+# ---- Keyring
+
+def keyring_attrs(username):
+    return ["service", APP, "account", username]
+
+
+def password_lookup(username):
+    try:
+        out = subprocess.run(["secret-tool", "lookup", *keyring_attrs(username)],
+                             capture_output=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if out.returncode != 0:
+        return None
+    return out.stdout.decode("utf-8", "replace").rstrip("\n") or None
+
+
+def password_store(username, password):
+    out = subprocess.run(["secret-tool", "store", "--label=Omarchy Events (CalDAV)", *keyring_attrs(username)],
+                         input=password.encode("utf-8"), capture_output=True, timeout=30)
+    return out.returncode == 0
+
+
+def password_clear(username):
+    try:
+        subprocess.run(["secret-tool", "clear", *keyring_attrs(username)], capture_output=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
+# ---- HTTP
+
+class DavError(Exception):
+    def __init__(self, kind, detail=""):
+        super().__init__(detail or kind)
+        self.kind = kind          # "auth", "network", "server", "notFound"
+        self.detail = detail
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+_opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=ssl.create_default_context()),
+                                      _NoRedirect())
+
+
+def request(method, url, username, password, body=None, headers=None, depth=None):
+    """Returns (status, headers, body bytes). Follows up to 5 redirects on the
+    same scheme rules; never sends the password anywhere url_allowed refuses."""
+    token = base64.b64encode(("%s:%s" % (username, password)).encode("utf-8")).decode("ascii")
+    for _ in range(6):
+        if not url_allowed(url):
+            raise DavError("server", "refusing a non-HTTPS address: %s" % url)
+        h = {"Authorization": "Basic " + token, "User-Agent": USER_AGENT}
+        if body is not None and not (headers and "Content-Type" in headers):
+            h["Content-Type"] = "application/xml; charset=utf-8"
+        if depth is not None:
+            h["Depth"] = str(depth)
+        if headers:
+            h.update(headers)
+        req = urllib.request.Request(url, data=body, method=method, headers=h)
+        try:
+            resp = _opener.open(req, timeout=TIMEOUT)
+            status, rh = resp.status, resp.headers
+            data = resp.read(MAX_RESPONSE + 1)
+        except urllib.error.HTTPError as e:
+            status, rh = e.code, e.headers
+            try:
+                data = e.read(MAX_RESPONSE + 1)
+            except OSError:
+                data = b""
+        except (urllib.error.URLError, socket.timeout, TimeoutError, ConnectionError, ssl.SSLError) as e:
+            raise DavError("network", str(getattr(e, "reason", e)))
+        if len(data) > MAX_RESPONSE:
+            raise DavError("server", "response too large")
+        if status in (301, 302, 307, 308) and rh.get("Location"):
+            url = urllib.parse.urljoin(url, rh["Location"])
+            continue
+        if status == 401 or status == 403:
+            raise DavError("auth", "the server refused the user name or password (HTTP %d)" % status)
+        return status, rh, data
+    raise DavError("server", "too many redirects")
+
+
+def propfind(url, username, password, props, depth):
+    body = ('<?xml version="1.0" encoding="utf-8"?>'
+            '<d:propfind xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:prop>%s</d:prop></d:propfind>'
+            % props).encode("utf-8")
+    status, _, data = request("PROPFIND", url, username, password, body, depth=depth)
+    if status == 404:
+        raise DavError("notFound", url)
+    if status != 207:
+        raise DavError("server", "PROPFIND %s answered HTTP %d" % (url, status))
+    try:
+        root = ET.fromstring(data)
+    except ET.ParseError:
+        raise DavError("server", "the server's answer isn't XML")
+    out = []
+    for resp in root.findall("d:response", NS):
+        href = resp.findtext("d:href", default="", namespaces=NS).strip()
+        for ps in resp.findall("d:propstat", NS):
+            if " 200 " not in (ps.findtext("d:status", default="", namespaces=NS) + " "):
+                continue
+            prop = ps.find("d:prop", NS)
+            if prop is not None:
+                out.append((urllib.parse.urljoin(url, href), prop))
+    return out
+
+
+def first_href(results, path):
+    for _, prop in results:
+        el = prop.find(path, NS)
+        if el is not None:
+            href = el.findtext("d:href", default="", namespaces=NS).strip()
+            if href:
+                return href
+    return None
+
+
+def discover(server, username, password):
+    """Returns the calendar home URL."""
+    candidates = [server]
+    split = urllib.parse.urlsplit(server)
+    if split.path in ("", "/"):
+        candidates.append(urllib.parse.urlunsplit((split.scheme, split.netloc, "/.well-known/caldav", "", "")))
+    principal = None
+    base = server
+    for url in candidates:
+        try:
+            res = propfind(url, username, password, "<d:current-user-principal/>", 0)
+        except DavError as e:
+            if e.kind in ("auth", "network"):
+                raise
+            continue
+        principal = first_href(res, "d:current-user-principal")
+        if principal:
+            base = url
+            break
+    if not principal:
+        raise DavError("server", "couldn't find your account on %s" % server)
+    principal = urllib.parse.urljoin(base, principal)
+    res = propfind(principal, username, password, "<c:calendar-home-set/>", 0)
+    home = first_href(res, "c:calendar-home-set")
+    if not home:
+        raise DavError("server", "the server didn't say where your calendars are")
+    return urllib.parse.urljoin(principal, home)
+
+
+def list_calendars(home, username, password):
+    res = propfind(home, username, password,
+                   "<d:displayname/><d:resourcetype/><c:supported-calendar-component-set/>", 1)
+    cals = []
+    for url, prop in res:
+        rt = prop.find("d:resourcetype", NS)
+        if rt is None or rt.find("c:calendar", NS) is None:
+            continue
+        comps = prop.find("c:supported-calendar-component-set", NS)
+        if comps is not None and len(comps) and not any(c.get("name") == "VEVENT" for c in comps):
+            continue
+        name = (prop.findtext("d:displayname", default="", namespaces=NS) or "").strip()
+        cals.append({"url": url if url.endswith("/") else url + "/", "name": name or url.rstrip("/").rsplit("/", 1)[-1]})
+    return cals
+
+
+def make_calendar(home, name, username, password):
+    slug = "omarchy-events-" + hashlib.sha1(os.urandom(8)).hexdigest()[:8]
+    url = urllib.parse.urljoin(home if home.endswith("/") else home + "/", slug + "/")
+    body = ('<?xml version="1.0" encoding="utf-8"?>'
+            '<c:mkcalendar xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:set><d:prop>'
+            '<d:displayname>%s</d:displayname>'
+            '<c:supported-calendar-component-set><c:comp name="VEVENT"/></c:supported-calendar-component-set>'
+            '</d:prop></d:set></c:mkcalendar>' % xml_escape(name)).encode("utf-8")
+    status, _, _ = request("MKCALENDAR", url, username, password, body)
+    if status not in (200, 201):
+        raise DavError("server", "the server wouldn't create a calendar (HTTP %d)" % status)
+    return url
+
+
+def xml_escape(s):
+    return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
+
+
+# ---- Events, with the same rules as Model.js
+
+def js_hash(s):
+    """Model.js's FNV-1a over UTF-16 code units, in base 36."""
+    h = 0x811C9DC5
+    data = s.encode("utf-16-le")
+    for i in range(0, len(data), 2):
+        h ^= data[i] | (data[i + 1] << 8)
+        h = (h * 0x01000193) & 0xFFFFFFFF
+    digits = "0123456789abcdefghijklmnopqrstuvwxyz"
+    out = ""
+    while True:
+        h, r = divmod(h, 36)
+        out = digits[r] + out
+        if h == 0:
+            return out
+
+
+def parse_date(s):
+    m = re.fullmatch(r"(\d{4})-(\d{2})-(\d{2})", s.strip()) if isinstance(s, str) else None
+    if not m:
+        return None
+    try:
+        d = datetime.date(int(m[1]), int(m[2]), int(m[3]))
+    except ValueError:
+        return None
+    return d if d.year >= 1600 else None
+
+
+def parse_time(s):
+    if s is None:
+        return -1
+    if not isinstance(s, str):
+        return None
+    s = s.strip()
+    if s == "":
+        return -1
+    m = re.fullmatch(r"(\d{1,2}):(\d{2})", s)
+    if not m or int(m[1]) > 23 or int(m[2]) > 59:
+        return None
+    return int(m[1]) * 60 + int(m[2])
+
+
+def item_of(entry):
+    if not isinstance(entry, dict):
+        return None
+    title = re.sub(r"\s+", " ", entry["title"]).strip()[:MAX_TITLE] if isinstance(entry.get("title"), str) else ""
+    # Model.js trims with JS \s, which also covers a few characters Python's
+    # doesn't; titles that differ only there just get a different hash id.
+    if not title or entry.get("kind") not in KINDS or entry.get("repeat") not in REPEATS:
+        return None
+    date = parse_date(entry.get("date"))
+    if not date:
+        return None
+    time = parse_time(entry.get("time"))
+    if time is None:
+        return None
+    minutes = entry.get("minutes")
+    if not isinstance(minutes, int) or isinstance(minutes, bool) or not 1 <= minutes <= 24 * 60:
+        minutes = 60
+    return {"title": title, "kind": entry["kind"], "date": date, "time": time,
+            "repeat": entry["repeat"], "minutes": minutes}
+
+
+def events_of(entries):
+    out, seen = [], set()
+    for entry in entries:
+        item = item_of(entry)
+        if not item:
+            continue
+        raw = entry.get("id")
+        if isinstance(raw, str) and ID_PATTERN.match(raw):
+            eid = raw
+        else:
+            key = "\n".join([item["title"], item["kind"], item["date"].isoformat(), str(item["time"]), item["repeat"]])
+            eid = "h" + js_hash(key)
+        base, k = eid, 2
+        while eid in seen:
+            eid = base[:60] + "-" + str(k)
+            k += 1
+        seen.add(eid)
+        item["id"] = eid
+        out.append(item)
+        if len(out) >= MAX_ITEMS:
+            break
+    return out
+
+
+def ics_text(s):
+    return (s.replace("\\", "\\\\").replace(";", "\\;").replace(",", "\\,")
+             .replace("\r\n", "\\n").replace("\n", "\\n").replace("\r", "\\n"))
+
+
+def fold(line):
+    """Folds a content line at 75 octets without splitting a UTF-8 character."""
+    data = line.encode("utf-8")
+    if len(data) <= 75:
+        return line
+    parts, start, limit = [], 0, 75
+    while start < len(data):
+        end = min(start + limit, len(data))
+        while end < len(data) and (data[end] & 0xC0) == 0x80:
+            end -= 1
+        parts.append(data[start:end].decode("utf-8"))
+        start, limit = end, 74
+    return "\r\n ".join(parts)
+
+
+PREFIX = {"birthday": "\U0001F382 ", "anniversary": "\U0001F48D "}
+CATEGORY = {"birthday": "Birthday", "anniversary": "Anniversary", "meeting": "Meeting", "reminder": "Reminder"}
+
+
+def rrule(item):
+    d, repeat = item["date"], item["repeat"]
+    if repeat == "none":
+        return None
+    if repeat == "week":
+        return "FREQ=WEEKLY"
+    if repeat == "year":
+        if d.month == 2 and d.day == 29:
+            return "FREQ=YEARLY;BYMONTH=2;BYMONTHDAY=28,29;BYSETPOS=-1"
+        return "FREQ=YEARLY"
+    if d.day > 28:  # the 29th-31st fall on the last day of shorter months
+        return "FREQ=MONTHLY;BYMONTHDAY=%s;BYSETPOS=-1" % ",".join(str(n) for n in range(28, d.day + 1))
+    return "FREQ=MONTHLY"
+
+
+def ics(item):
+    """The event as iCalendar text, without DTSTAMP (added when sent), so the
+    text only changes when the event does. Times are floating: they stay at
+    the same wall-clock time wherever the calendar is read."""
+    d, time = item["date"], item["time"]
+    summary = PREFIX.get(item["kind"], "") + item["title"]
+    lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//taatzone//Omarchy Events//EN", "CALSCALE:GREGORIAN",
+             "BEGIN:VEVENT", "UID:%s@omarchy-events" % item["id"], "SUMMARY:" + ics_text(summary),
+             "CATEGORIES:" + CATEGORY[item["kind"]]]
+    if time < 0:
+        lines += ["DTSTART;VALUE=DATE:" + d.strftime("%Y%m%d"),
+                  "DTEND;VALUE=DATE:" + (d + datetime.timedelta(days=1)).strftime("%Y%m%d"),
+                  "TRANSP:TRANSPARENT"]
+    else:
+        start = datetime.datetime(d.year, d.month, d.day, time // 60, time % 60)
+        end = start + datetime.timedelta(minutes=item["minutes"])
+        lines += ["DTSTART:" + start.strftime("%Y%m%dT%H%M%S"), "DTEND:" + end.strftime("%Y%m%dT%H%M%S")]
+    rule = rrule(item)
+    if rule:
+        lines.append("RRULE:" + rule)
+    # All-day: 09:00 that day. Meetings: 15 minutes before. Reminders: on time.
+    trigger = "PT9H" if time < 0 else "-PT15M" if item["kind"] == "meeting" else "PT0S"
+    lines += ["BEGIN:VALARM", "ACTION:DISPLAY", "DESCRIPTION:" + ics_text(summary),
+              "TRIGGER:" + trigger, "END:VALARM", "END:VEVENT", "END:VCALENDAR"]
+    return lines
+
+
+def ics_body(lines):
+    stamp = "DTSTAMP:" + datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    i = lines.index("BEGIN:VEVENT") + 1
+    out = lines[:i] + [stamp] + lines[i:]
+    return ("\r\n".join(fold(l) for l in out) + "\r\n").encode("utf-8")
+
+
+# ---- Commands
+
+def cmd_status():
+    cfg = load_config()
+    if not cfg:
+        emit(status="unconfigured")
+        return 0
+    emit(status="configured", calendar=cfg["calendar_name"], server=urllib.parse.urlsplit(cfg["calendar_url"]).hostname)
+    return 0
+
+
+def cmd_sync(events_path):
+    cfg = load_config()
+    if not cfg:
+        emit(status="unconfigured")
+        return 0
+    host = urllib.parse.urlsplit(cfg["calendar_url"]).hostname
+    raw = read_json(events_path, None)
+    if not isinstance(raw, list):
+        emit(status="error", error="events", detail="the events file isn't a readable list")
+        return 0
+    events = events_of(raw)
+
+    os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
+    lock = open(LOCK_FILE, "a")
+    fcntl.flock(lock, fcntl.LOCK_EX)   # every bar may ask; they take turns
+
+    password = password_lookup(cfg["username"])
+    if not password:
+        emit(status="error", error="auth", detail="no password in the keyring", calendar=cfg["calendar_name"], server=host)
+        return 0
+
+    state = read_json(STATE_FILE, {})
+    if not isinstance(state, dict) or state.get("calendar_url") != cfg["calendar_url"]:
+        state = {"calendar_url": cfg["calendar_url"], "items": {}}
+    known = state.get("items") if isinstance(state.get("items"), dict) else {}
+    state["items"] = known
+
+    pushed = deleted = 0
+    try:
+        wanted = {}
+        for item in events:
+            lines = ics(item)
+            digest = hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()
+            wanted[item["id"]] = True
+            if isinstance(known.get(item["id"]), dict) and known[item["id"]].get("hash") == digest:
+                continue
+            url = cfg["calendar_url"] + urllib.parse.quote(item["id"]) + ".ics"
+            status, _, _ = request("PUT", url, cfg["username"], password, ics_body(lines),
+                                   headers={"Content-Type": "text/calendar; charset=utf-8"})
+            if status not in (200, 201, 204):
+                raise DavError("server", "saving %s answered HTTP %d" % (item["title"], status))
+            known[item["id"]] = {"hash": digest}
+            pushed += 1
+            write_json(STATE_FILE, state)
+        for eid in [k for k in known if k not in wanted]:
+            if not ID_PATTERN.match(eid):
+                del known[eid]
+                continue
+            url = cfg["calendar_url"] + urllib.parse.quote(eid) + ".ics"
+            status, _, _ = request("DELETE", url, cfg["username"], password)
+            if status not in (200, 202, 204, 404, 410):
+                raise DavError("server", "deleting an event answered HTTP %d" % status)
+            del known[eid]
+            deleted += 1
+            write_json(STATE_FILE, state)
+    except DavError as e:
+        write_json(STATE_FILE, state)
+        emit(status="error", error=e.kind if e.kind != "notFound" else "server", detail=e.detail,
+             calendar=cfg["calendar_name"], server=host, pushed=pushed, deleted=deleted)
+        return 0
+
+    write_json(STATE_FILE, state)
+    emit(status="ok", calendar=cfg["calendar_name"], server=host, pushed=pushed, deleted=deleted,
+         count=len(events), at=datetime.datetime.now().astimezone().isoformat(timespec="seconds"))
+    return 0
+
+
+def ask(prompt, default=""):
+    try:
+        value = input("%s%s: " % (prompt, " [%s]" % default if default else "")).strip()
+    except EOFError:
+        raise SystemExit(1)
+    return value or default
+
+
+def cmd_setup():
+    print("Omarchy Events: connect a calendar\n")
+    print("  1) iCloud (iPhone, iPad and Mac Calendar)")
+    print("  2) Another CalDAV server (Fastmail, Nextcloud, ...)\n")
+    choice = ask("Choose", "1")
+    if choice == "2":
+        server = ask("Server address, like https://caldav.fastmail.com/")
+        if not server.startswith(("https://", "http://")):
+            server = "https://" + server
+        if not url_allowed(server):
+            print("Only https:// addresses are allowed.")
+            return 1
+        username = ask("User name")
+        print("\nUse an app password if your provider has them.")
+    else:
+        server = ICLOUD
+        username = ask("Apple Account email")
+        print("\nUse an app-specific password, not your Apple Account password.")
+        print("Make one at https://account.apple.com > Sign-In and Security > App-Specific Passwords.")
+    if not username:
+        print("A user name is needed.")
+        return 1
+    password = getpass.getpass("Password (not shown): ").strip()
+    if not password:
+        print("A password is needed.")
+        return 1
+
+    print("\nLooking for your calendars...")
+    try:
+        home = discover(server, username, password)
+        cals = list_calendars(home, username, password)
+    except DavError as e:
+        print("Couldn't connect: %s" % (e.detail or e.kind))
+        return 1
+
+    print()
+    for i, c in enumerate(cals, 1):
+        print("  %d) %s" % (i, c["name"]))
+    new = len(cals) + 1
+    print("  %d) A new calendar called \"Events\"\n" % new)
+    pick = ask("Which calendar should events go to?", str(new))
+    try:
+        n = int(pick)
+    except ValueError:
+        n = 0
+    if 1 <= n <= len(cals):
+        cal = cals[n - 1]
+    elif n == new:
+        try:
+            cal = {"url": make_calendar(home, "Events", username, password), "name": "Events"}
+        except DavError as e:
+            print("Couldn't create it: %s\nRun setup again and pick an existing calendar." % (e.detail or e.kind))
+            return 1
+    else:
+        print("That isn't one of the choices.")
+        return 1
+
+    old = load_config()
+    if old and old["username"] != username:
+        password_clear(old["username"])
+    if not password_store(username, password):
+        print("Couldn't save the password in the keyring (is gnome-keyring running?).")
+        return 1
+    write_json(CONFIG_FILE, {"server": server, "username": username,
+                             "calendar_url": cal["url"], "calendar_name": cal["name"]})
+    if not old or old["calendar_url"] != cal["url"]:
+        try:
+            os.remove(STATE_FILE)
+        except OSError:
+            pass
+    print("\nConnected. Events go to \"%s\"." % cal["name"])
+    try:
+        subprocess.run(["omarchy-shell", "io.github.taatzone.events", "sync"], capture_output=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return 0
+
+
+def cmd_disconnect():
+    cfg = load_config()
+    if cfg:
+        password_clear(cfg["username"])
+    for path in (CONFIG_FILE, STATE_FILE):
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+    emit(status="unconfigured")
+    return 0
+
+
+def main(argv):
+    if len(argv) >= 2 and argv[1] == "setup":
+        try:
+            return cmd_setup()
+        except KeyboardInterrupt:
+            print()
+            return 130
+    if len(argv) == 3 and argv[1] == "sync":
+        return cmd_sync(argv[2])
+    if len(argv) == 2 and argv[1] == "status":
+        return cmd_status()
+    if len(argv) == 2 and argv[1] == "disconnect":
+        return cmd_disconnect()
+    print(__doc__.strip(), file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
