@@ -97,7 +97,9 @@ def load_config():
     for key in ("calendar_url", "username", "calendar_name"):
         if not isinstance(cfg.get(key), str) or not cfg[key]:
             return None
-    if not url_allowed(cfg["calendar_url"]):
+    if not isinstance(cfg.get("trusted"), str) or not cfg["trusted"]:
+        cfg["trusted"] = urllib.parse.urlsplit(cfg["calendar_url"]).hostname or ""
+    if not url_allowed(cfg["calendar_url"]) or not host_trusted(cfg["calendar_url"], cfg["trusted"]):
         return None
     return cfg
 
@@ -110,6 +112,19 @@ def url_allowed(url):
     if parts.scheme == "https" and parts.hostname:
         return True
     return parts.scheme == "http" and parts.hostname in ("localhost", "127.0.0.1", "::1")
+
+
+def trusted_domain(server):
+    """The hosts the password may be sent to: iCloud's own domain for iCloud
+    (its accounts live on pNN-caldav.icloud.com), else the server's host and
+    its subdomains."""
+    host = (urllib.parse.urlsplit(server).hostname or "").lower()
+    return "icloud.com" if host == "icloud.com" or host.endswith(".icloud.com") else host
+
+
+def host_trusted(url, trusted):
+    host = (urllib.parse.urlsplit(url).hostname or "").lower()
+    return bool(trusted) and (host == trusted or host.endswith("." + trusted))
 
 
 # ---- Keyring
@@ -160,13 +175,21 @@ _opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=ssl.cr
                                       _NoRedirect())
 
 
+# Set once per run, from the server the user chose: see trusted_domain.
+TRUSTED = ""
+
+
 def request(method, url, username, password, body=None, headers=None, depth=None):
-    """Returns (status, headers, body bytes). Follows up to 5 redirects on the
-    same scheme rules; never sends the password anywhere url_allowed refuses."""
+    """Returns (status, headers, body bytes). Follows up to 5 redirects. The
+    password is only ever sent over HTTPS (or to localhost) and only to the
+    trusted domain: an address or redirect anywhere else is refused."""
     token = base64.b64encode(("%s:%s" % (username, password)).encode("utf-8")).decode("ascii")
     for _ in range(6):
         if not url_allowed(url):
             raise DavError("server", "refusing a non-HTTPS address: %s" % url)
+        if not host_trusted(url, TRUSTED):
+            raise DavError("server", "refusing to send the password to another server: %s"
+                           % (urllib.parse.urlsplit(url).hostname or url))
         h = {"Authorization": "Basic " + token, "User-Agent": USER_AGENT}
         if body is not None and not (headers and "Content-Type" in headers):
             h["Content-Type"] = "application/xml; charset=utf-8"
@@ -473,6 +496,8 @@ def cmd_sync(events_path):
     if not cfg:
         emit(status="unconfigured")
         return 0
+    global TRUSTED
+    TRUSTED = cfg["trusted"]
     host = urllib.parse.urlsplit(cfg["calendar_url"]).hostname
     raw = read_json(events_path, None)
     if not isinstance(raw, list):
@@ -570,6 +595,8 @@ def cmd_setup():
         print("A password is needed.")
         return 1
 
+    global TRUSTED
+    TRUSTED = trusted_domain(server)
     print("\nLooking for your calendars...")
     try:
         home = discover(server, username, password)
@@ -606,7 +633,7 @@ def cmd_setup():
     if not password_store(username, password):
         print("Couldn't save the password in the keyring (is gnome-keyring running?).")
         return 1
-    write_json(CONFIG_FILE, {"server": server, "username": username,
+    write_json(CONFIG_FILE, {"server": server, "username": username, "trusted": TRUSTED,
                              "calendar_url": cal["url"], "calendar_name": cal["name"]})
     if not old or old["calendar_url"] != cal["url"]:
         try:
