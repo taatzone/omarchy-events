@@ -13,7 +13,7 @@ import "Model.js" as Model
 //
 // Kept in $XDG_DATA_HOME/omarchy-events/events.json (by default
 // ~/.local/share/...), shared by every bar on every monitor. When a calendar
-// is connected (iCloud, or any CalDAV server), bin/omarchy-events-caldav
+// is connected (iCloud, Google Calendar, or any CalDAV server), bin/omarchy-events-caldav
 // pushes every change to it, so the events and their alarms show up on the
 // phone. Sync only goes online when an event was added, changed or deleted.
 //
@@ -167,7 +167,8 @@ BarWidget {
 
   function syncText() {
     var s = root.sync
-    var where = s.server === "caldav.icloud.com" || /icloud\.com$/.test(s.server) ? "iCloud" : s.server
+    var where = s.server === "google" ? "Google Calendar"
+      : /(^|\.)icloud\.com$/.test(s.server) ? "iCloud" : s.server
     if (syncer.running && s.status !== "unconfigured") return strings.t("sync.running").arg(where || s.calendar)
     switch (s.status) {
     case "unconfigured": return strings.t("sync.unconfigured")

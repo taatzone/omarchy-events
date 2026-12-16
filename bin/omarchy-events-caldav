@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Put Omarchy Events into a CalDAV calendar: iCloud (iPhone, iPad and Mac
-Calendar), or any other CalDAV server such as Fastmail or Nextcloud.
+"""Put Omarchy Events into a calendar: iCloud (iPhone, iPad and Mac Calendar),
+Google Calendar, or any other CalDAV server such as Fastmail or Nextcloud.
 
   omarchy-events-caldav setup                 connect a calendar (interactive)
   omarchy-events-caldav sync <events.json>    push the events, print one JSON line
@@ -12,8 +12,8 @@ one calendar event, <id>.ics, with an alarm, and is written again only when it
 changes; an event deleted from the file is deleted from the calendar. Events
 already in the calendar that this script didn't write are never touched.
 
-The password (for iCloud, an app-specific password) is kept in the desktop
-keyring through `secret-tool`, never in a file. Only HTTPS is used, except to
+The password (for iCloud, an app-specific password), or for Google the OAuth
+sign-in, is kept in the desktop keyring through `secret-tool`, never in a file. Only HTTPS is used, except to
 localhost. Standard library only.
 """
 
@@ -22,9 +22,11 @@ import datetime
 import fcntl
 import getpass
 import hashlib
+import http.server
 import json
 import os
 import re
+import secrets
 import socket
 import ssl
 import subprocess
@@ -94,6 +96,14 @@ def load_config():
     cfg = read_json(CONFIG_FILE, None)
     if not isinstance(cfg, dict):
         return None
+    cfg["provider"] = "google" if cfg.get("provider") == "google" else "caldav"
+    if cfg["provider"] == "google":
+        for key in ("client_id", "calendar_id", "calendar_name", "username"):
+            if not isinstance(cfg.get(key), str) or not cfg[key]:
+                return None
+        if not GOOGLE_CLIENT_ID.match(cfg["client_id"]) or not GOOGLE_CALENDAR_ID.match(cfg["calendar_id"]):
+            return None
+        return cfg
     for key in ("calendar_url", "username", "calendar_name"):
         if not isinstance(cfg.get(key), str) or not cfg[key]:
             return None
@@ -508,14 +518,233 @@ def ics_body(lines):
     return ("\r\n".join(fold(l) for l in out) + "\r\n").encode("utf-8")
 
 
+# ---- Google Calendar
+#
+# Google doesn't take passwords for its calendars, so Google Calendar is used
+# through its REST API with OAuth: the user signs in in the browser, once, and
+# the refresh token Google gives back is kept in the keyring with the OAuth
+# client's secret. The only scope asked for is calendar.app.created: the
+# script can create its own calendar and manage events on it, and can't see
+# or change any other calendar. Only Google's two API hosts are ever called,
+# over HTTPS on port 443, and redirects are never followed.
+
+GOOGLE_AUTH = "https://accounts.google.com/o/oauth2/v2/auth"   # opened in the browser, never fetched here
+GOOGLE_TOKEN = "https://oauth2.googleapis.com/token"
+GOOGLE_REVOKE = "https://oauth2.googleapis.com/revoke"
+GOOGLE_API = "https://www.googleapis.com/calendar/v3"
+GOOGLE_ORIGINS = {"https://oauth2.googleapis.com:443", "https://www.googleapis.com:443"}
+GOOGLE_SCOPE = "https://www.googleapis.com/auth/calendar.app.created"
+GOOGLE_CLIENT_ID = re.compile(r"^[0-9A-Za-z._-]{1,200}\.apps\.googleusercontent\.com$")
+GOOGLE_CALENDAR_ID = re.compile(r"^[0-9A-Za-z._@-]{1,256}$")
+GOOGLE_EVENT_ID = re.compile(r"^[0-9a-v]{5,1024}$")
+
+
+def google_api(method, url, token=None, body=None, form=None):
+    """Returns (status, parsed JSON or None). Refuses any address that isn't
+    one of Google's API hosts before anything is sent."""
+    if not url_allowed(url) or origin_of(url) not in GOOGLE_ORIGINS:
+        raise DavError("untrusted", origin_of(url) or url)
+    headers = {"User-Agent": USER_AGENT, "Accept": "application/json"}
+    data = None
+    if token:
+        headers["Authorization"] = "Bearer " + token
+    if form is not None:
+        data = urllib.parse.urlencode(form).encode("ascii")
+        headers["Content-Type"] = "application/x-www-form-urlencoded"
+    elif body is not None:
+        data = json.dumps(body).encode("utf-8")
+        headers["Content-Type"] = "application/json; charset=utf-8"
+    req = urllib.request.Request(url, data=data, method=method, headers=headers)
+    try:
+        resp = _opener.open(req, timeout=TIMEOUT)
+        status, raw = resp.status, resp.read(MAX_RESPONSE + 1)
+    except urllib.error.HTTPError as e:
+        status = e.code
+        try:
+            raw = e.read(MAX_RESPONSE + 1)
+        except OSError:
+            raw = b""
+    except (urllib.error.URLError, socket.timeout, TimeoutError, ConnectionError, ssl.SSLError) as e:
+        raise DavError("network", str(getattr(e, "reason", e)))
+    if len(raw) > MAX_RESPONSE:
+        raise DavError("server", "response too large")
+    try:
+        parsed = json.loads(raw.decode("utf-8")) if raw else None
+    except ValueError:
+        parsed = None
+    if status == 401:
+        raise DavError("auth", "Google refused the sign-in; reconnect")
+    return status, parsed
+
+
+def google_error(status, parsed):
+    msg = ""
+    if isinstance(parsed, dict):
+        err = parsed.get("error")
+        msg = err.get("message", "") if isinstance(err, dict) else str(parsed.get("error_description") or err or "")
+    return ("Google answered HTTP %d: %s" % (status, msg[:160])).rstrip(": ")
+
+
+def google_access_token(client_id, secret):
+    status, parsed = google_api("POST", GOOGLE_TOKEN, form={
+        "client_id": client_id, "client_secret": secret.get("client_secret", ""),
+        "refresh_token": secret.get("refresh_token", ""), "grant_type": "refresh_token"})
+    if status == 400 and isinstance(parsed, dict) and parsed.get("error") in ("invalid_grant", "invalid_client", "unauthorized_client"):
+        raise DavError("auth", "Google no longer accepts this sign-in; reconnect")
+    if status != 200 or not isinstance(parsed, dict) or not isinstance(parsed.get("access_token"), str):
+        raise DavError("server", google_error(status, parsed))
+    return parsed["access_token"]
+
+
+def local_timezone():
+    """The IANA name of the local time zone, which Google needs for timed
+    and repeating events; UTC if it can't be found."""
+    name = os.environ.get("TZ", "").lstrip(":")
+    if not name:
+        path = os.path.realpath("/etc/localtime")
+        i = path.find("/zoneinfo/")
+        name = path[i + len("/zoneinfo/"):] if i >= 0 else ""
+        for prefix in ("posix/", "right/"):
+            if name.startswith(prefix):
+                name = name[len(prefix):]
+    return name if re.fullmatch(r"[A-Za-z_]+(/[A-Za-z0-9_+-]+){0,2}", name) else "UTC"
+
+
+def google_event_id(eid, attempt=0):
+    """A Google event id (base32hex: 0-9 and a-v) made from the event's id."""
+    raw = "oe" + eid + ("" if attempt == 0 else "~%d" % attempt)
+    return base64.b32hexencode(raw.encode("utf-8")).decode("ascii").rstrip("=").lower()
+
+
+def google_event(item, tz):
+    """The event as a Google Calendar event. All-day events get an alert at
+    09:00 the day before (Google can't alert later than midnight on the day
+    itself); meetings 15 minutes before; timed reminders on time."""
+    d, time = item["date"], item["time"]
+    if d.year == NO_YEAR:     # Google doesn't take dates that early; 2000 keeps 29 February
+        d = d.replace(year=2000)
+    summary = PREFIX.get(item["kind"], "") + item["title"]
+    body = {"summary": summary, "status": "confirmed"}
+    if time < 0:
+        body["start"] = {"date": d.isoformat()}
+        body["end"] = {"date": (d + datetime.timedelta(days=1)).isoformat()}
+        body["transparency"] = "transparent"
+        minutes = 15 * 60
+    else:
+        start = datetime.datetime(d.year, d.month, d.day, time // 60, time % 60)
+        end = start + datetime.timedelta(minutes=item["minutes"])
+        body["start"] = {"dateTime": start.strftime("%Y-%m-%dT%H:%M:%S"), "timeZone": tz}
+        body["end"] = {"dateTime": end.strftime("%Y-%m-%dT%H:%M:%S"), "timeZone": tz}
+        minutes = 15 if item["kind"] == "meeting" else 0
+    rule = rrule(dict(item, date=d))
+    if rule:
+        body["recurrence"] = ["RRULE:" + rule]
+    body["reminders"] = {"useDefault": False, "overrides": [{"method": "popup", "minutes": minutes}]}
+    return body
+
+
+def google_secret(cfg):
+    raw = password_lookup(cfg["username"])
+    try:
+        secret = json.loads(raw) if raw else None
+    except ValueError:
+        secret = None
+    if not isinstance(secret, dict) or not secret.get("refresh_token"):
+        return None
+    return secret
+
+
+class GoogleBackend:
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.base = "%s/calendars/%s/events" % (GOOGLE_API, urllib.parse.quote(cfg["calendar_id"], safe=""))
+        self.tz = local_timezone()
+        self.token = None
+
+    state_key = property(lambda self: "google:" + self.cfg["calendar_id"])
+
+    def open(self):
+        secret = google_secret(self.cfg)
+        if not secret:
+            raise DavError("auth", "no Google sign-in in the keyring")
+        self.token = google_access_token(self.cfg["client_id"], secret)
+
+    def digest(self, item):
+        return hashlib.sha256(json.dumps(google_event(item, self.tz), sort_keys=True).encode("utf-8")).hexdigest()
+
+    def push(self, item, known):
+        """Writes the event; returns what to remember about it."""
+        body = google_event(item, self.tz)
+        gid = known.get("gid") if isinstance(known.get("gid"), str) and GOOGLE_EVENT_ID.match(known["gid"]) else None
+        for attempt in range(4):
+            gid = gid or google_event_id(item["id"], attempt)
+            status, parsed = google_api("PUT", "%s/%s" % (self.base, gid), self.token, body=body)
+            if status == 200:
+                return {"gid": gid}
+            if status in (404, 410):
+                status, parsed = google_api("POST", self.base, self.token, body=dict(body, id=gid))
+                if status == 200:
+                    return {"gid": gid}
+            if status != 409:      # 409: that id is taken (e.g. deleted long ago): try another
+                raise DavError("server", google_error(status, parsed))
+            gid = None
+        raise DavError("server", "Google kept refusing the event's id")
+
+    def delete(self, eid, known):
+        gid = known.get("gid") if isinstance(known.get("gid"), str) and GOOGLE_EVENT_ID.match(known["gid"]) else None
+        if not gid:
+            return
+        status, parsed = google_api("DELETE", "%s/%s" % (self.base, gid), self.token)
+        if status not in (200, 204, 404, 410):
+            raise DavError("server", google_error(status, parsed))
+
+
+class CalDavBackend:
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.password = None
+
+    state_key = property(lambda self: self.cfg["calendar_url"])
+
+    def open(self):
+        global TRUSTED_ORIGINS, TRUST_ICLOUD
+        TRUSTED_ORIGINS, TRUST_ICLOUD = set(self.cfg["origins"]), self.cfg["icloud"]
+        self.password = password_lookup(self.cfg["username"])
+        if not self.password:
+            raise DavError("auth", "no password in the keyring")
+
+    def digest(self, item):
+        return hashlib.sha256("\n".join(ics(item)).encode("utf-8")).hexdigest()
+
+    def push(self, item, known):
+        url = self.cfg["calendar_url"] + urllib.parse.quote(item["id"]) + ".ics"
+        status, _, _, _ = request("PUT", url, self.cfg["username"], self.password, ics_body(ics(item)),
+                                  headers={"Content-Type": "text/calendar; charset=utf-8"})
+        if status not in (200, 201, 204):
+            raise DavError("server", "saving %s answered HTTP %d" % (item["title"], status))
+        return {}
+
+    def delete(self, eid, known):
+        if not ID_PATTERN.match(eid):
+            return
+        url = self.cfg["calendar_url"] + urllib.parse.quote(eid) + ".ics"
+        status, _, _, _ = request("DELETE", url, self.cfg["username"], self.password)
+        if status not in (200, 202, 204, 404, 410):
+            raise DavError("server", "deleting an event answered HTTP %d" % status)
+
+
 # ---- Commands
+
+def server_of(cfg):
+    return "google" if cfg["provider"] == "google" else urllib.parse.urlsplit(cfg["calendar_url"]).hostname
+
 
 def cmd_status():
     cfg = load_config()
     if not cfg:
         emit(status="unconfigured")
         return 0
-    emit(status="configured", calendar=cfg["calendar_name"], server=urllib.parse.urlsplit(cfg["calendar_url"]).hostname)
+    emit(status="configured", calendar=cfg["calendar_name"], server=server_of(cfg))
     return 0
 
 
@@ -524,62 +753,53 @@ def cmd_sync(events_path):
     if not cfg:
         emit(status="unconfigured")
         return 0
-    global TRUSTED_ORIGINS, TRUST_ICLOUD
-    TRUSTED_ORIGINS, TRUST_ICLOUD = set(cfg["origins"]), cfg["icloud"]
-    host = urllib.parse.urlsplit(cfg["calendar_url"]).hostname
+    host = server_of(cfg)
     raw = read_json(events_path, None)
     if not isinstance(raw, list):
         emit(status="error", error="events", detail="the events file isn't a readable list")
         return 0
     events = events_of(raw)
+    backend = GoogleBackend(cfg) if cfg["provider"] == "google" else CalDavBackend(cfg)
 
     os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
     lock = open(LOCK_FILE, "a")
     fcntl.flock(lock, fcntl.LOCK_EX)   # every bar may ask; they take turns
 
-    password = password_lookup(cfg["username"])
-    if not password:
-        emit(status="error", error="auth", detail="no password in the keyring", calendar=cfg["calendar_name"], server=host)
-        return 0
-
     state = read_json(STATE_FILE, {})
-    if not isinstance(state, dict) or state.get("calendar_url") != cfg["calendar_url"]:
-        state = {"calendar_url": cfg["calendar_url"], "items": {}}
+    if not isinstance(state, dict) or state.get("calendar_url") != backend.state_key:
+        state = {"calendar_url": backend.state_key, "items": {}}
     known = state.get("items") if isinstance(state.get("items"), dict) else {}
     state["items"] = known
 
     pushed = deleted = 0
     try:
         wanted = {}
+        pending = []
         for item in events:
-            lines = ics(item)
-            digest = hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()
+            digest = backend.digest(item)
             wanted[item["id"]] = True
-            if isinstance(known.get(item["id"]), dict) and known[item["id"]].get("hash") == digest:
-                continue
-            url = cfg["calendar_url"] + urllib.parse.quote(item["id"]) + ".ics"
-            status, _, _, _ = request("PUT", url, cfg["username"], password, ics_body(lines),
-                                   headers={"Content-Type": "text/calendar; charset=utf-8"})
-            if status not in (200, 201, 204):
-                raise DavError("server", "saving %s answered HTTP %d" % (item["title"], status))
-            known[item["id"]] = {"hash": digest}
+            had = known.get(item["id"]) if isinstance(known.get(item["id"]), dict) else {}
+            if had.get("hash") != digest:
+                pending.append((item, digest, had))
+        gone = [k for k in known if k not in wanted]
+        if pending or gone:            # only go online when something changed
+            backend.open()
+        for item, digest, had in pending:
+            extra = backend.push(item, had)
+            known[item["id"]] = dict(extra, hash=digest)
             pushed += 1
             write_json(STATE_FILE, state)
-        for eid in [k for k in known if k not in wanted]:
-            if not ID_PATTERN.match(eid):
-                del known[eid]
-                continue
-            url = cfg["calendar_url"] + urllib.parse.quote(eid) + ".ics"
-            status, _, _, _ = request("DELETE", url, cfg["username"], password)
-            if status not in (200, 202, 204, 404, 410):
-                raise DavError("server", "deleting an event answered HTTP %d" % status)
+        for eid in gone:
+            backend.delete(eid, known[eid] if isinstance(known[eid], dict) else {})
             del known[eid]
             deleted += 1
             write_json(STATE_FILE, state)
     except DavError as e:
         write_json(STATE_FILE, state)
-        detail = ("refused to send the password to %s, which setup didn't approve" % e.detail
-                  if e.kind == "untrusted" else e.detail)
+        if e.kind == "untrusted":
+            detail = "refused to send the password to %s, which setup didn't approve" % e.detail
+        else:
+            detail = e.detail
         emit(status="error", error=e.kind if e.kind in ("auth", "network") else "server", detail=detail,
              calendar=cfg["calendar_name"], server=host, pushed=pushed, deleted=deleted)
         return 0
@@ -598,12 +818,134 @@ def ask(prompt, default=""):
     return value or default
 
 
+def open_browser(url):
+    try:
+        subprocess.Popen(["xdg-open", url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+    except OSError:
+        pass
+
+
+def google_sign_in(client_id, client_secret, timeout=300):
+    """The OAuth loopback flow with PKCE. Returns the refresh token."""
+    verifier = secrets.token_urlsafe(64)
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).decode("ascii").rstrip("=")
+    state = secrets.token_urlsafe(24)
+    got = {}
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            if query.get("state", [""])[0] == state and not got:
+                got["code"] = query.get("code", [""])[0]
+                got["error"] = query.get("error", [""])[0]
+            text = b"Omarchy Events: you can close this tab and go back to the terminal.\n"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(text)))
+            self.end_headers()
+            self.wfile.write(text)
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    server.timeout = 1
+    redirect = "http://127.0.0.1:%d" % server.server_address[1]
+    url = GOOGLE_AUTH + "?" + urllib.parse.urlencode({
+        "client_id": client_id, "redirect_uri": redirect, "response_type": "code", "scope": GOOGLE_SCOPE,
+        "code_challenge": challenge, "code_challenge_method": "S256", "state": state,
+        "access_type": "offline", "prompt": "consent"})
+    print("\nSign in to Google in the browser that just opened. If none did, open this address:\n\n  %s\n" % url)
+    open_browser(url)
+    deadline = datetime.datetime.now() + datetime.timedelta(seconds=timeout)
+    try:
+        while not got and datetime.datetime.now() < deadline:
+            server.handle_request()
+    finally:
+        server.server_close()
+    if not got:
+        raise DavError("auth", "no answer from the browser within %d minutes" % (timeout // 60))
+    if got.get("error") or not got.get("code"):
+        raise DavError("auth", "Google sign-in was cancelled (%s)" % (got.get("error") or "no code")[:60])
+    status, parsed = google_api("POST", GOOGLE_TOKEN, form={
+        "client_id": client_id, "client_secret": client_secret, "code": got["code"], "code_verifier": verifier,
+        "redirect_uri": redirect, "grant_type": "authorization_code"})
+    if status != 200 or not isinstance(parsed, dict) or not isinstance(parsed.get("refresh_token"), str):
+        raise DavError("auth", google_error(status, parsed))
+    return parsed["refresh_token"], parsed.get("access_token")
+
+
+def setup_google():
+    print("\nGoogle Calendar needs an OAuth client of your own (free, about 5 minutes, once):")
+    print("  1. At https://console.cloud.google.com create a project, and enable the Google Calendar API.")
+    print("  2. OAuth consent screen: External; add your Google account as a test user,")
+    print("     then Publish the app, so the sign-in doesn't expire after 7 days.")
+    print("  3. Credentials > Create credentials > OAuth client ID > Desktop app.")
+    print("The README has the details. Events go to a new calendar called \"Events\";")
+    print("the plugin can't see or change your other calendars.\n")
+    old = load_config()
+    reuse = old if old and old["provider"] == "google" else None
+    client_id = ask("Client ID", reuse["client_id"] if reuse else "")
+    if not GOOGLE_CLIENT_ID.match(client_id):
+        print("That doesn't look like a client ID (it ends in .apps.googleusercontent.com).")
+        return 1
+    client_secret = getpass.getpass("Client secret (not shown): ").strip()
+    if not client_secret or len(client_secret) > 200:
+        print("A client secret is needed.")
+        return 1
+    try:
+        refresh, access = google_sign_in(client_id, client_secret)
+        if not access:
+            access = google_access_token(client_id, {"client_secret": client_secret, "refresh_token": refresh})
+        calendar_id = None
+        if reuse and reuse["client_id"] == client_id:
+            url = "%s/calendars/%s" % (GOOGLE_API, urllib.parse.quote(reuse["calendar_id"], safe=""))
+            status, _ = google_api("GET", url, access)
+            calendar_id = reuse["calendar_id"] if status == 200 else None
+        if not calendar_id:
+            status, parsed = google_api("POST", GOOGLE_API + "/calendars", access,
+                                        body={"summary": "Events", "timeZone": local_timezone()})
+            if status != 200 or not isinstance(parsed, dict) or not GOOGLE_CALENDAR_ID.match(str(parsed.get("id", ""))):
+                raise DavError("server", google_error(status, parsed))
+            calendar_id = parsed["id"]
+    except DavError as e:
+        print("Couldn't connect: %s" % (e.detail or e.kind))
+        return 1
+    username = "google:" + client_id
+    if old and old["username"] != username:
+        password_clear(old["username"])
+    if not password_store(username, json.dumps({"client_secret": client_secret, "refresh_token": refresh})):
+        print("Couldn't save the sign-in in the keyring (is gnome-keyring running?).")
+        return 1
+    finish_setup(old, {"provider": "google", "username": username, "client_id": client_id,
+                       "calendar_id": calendar_id, "calendar_name": "Events"}, "google:" + calendar_id)
+    print("\nConnected. Events go to the \"Events\" calendar in Google Calendar.")
+    return 0
+
+
+def finish_setup(old, cfg, state_key):
+    write_json(CONFIG_FILE, cfg)
+    if not old or (old.get("calendar_url") if old["provider"] != "google" else "google:" + old["calendar_id"]) != state_key:
+        try:
+            os.remove(STATE_FILE)
+        except OSError:
+            pass
+    try:
+        subprocess.run(["omarchy-shell", "io.github.taatzone.events", "sync"], capture_output=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
 def cmd_setup():
     print("Omarchy Events: connect a calendar\n")
     print("  1) iCloud (iPhone, iPad and Mac Calendar)")
-    print("  2) Another CalDAV server (Fastmail, Nextcloud, ...)\n")
+    print("  2) Google Calendar")
+    print("  3) Another CalDAV server (Fastmail, Nextcloud, ...)\n")
     choice = ask("Choose", "1")
     if choice == "2":
+        return setup_google()
+    if choice == "3":
         server = ask("Server address, like https://caldav.fastmail.com/")
         if not server.startswith(("https://", "http://")):
             server = "https://" + server
@@ -676,24 +1018,22 @@ def cmd_setup():
     if not password_store(username, password):
         print("Couldn't save the password in the keyring (is gnome-keyring running?).")
         return 1
-    write_json(CONFIG_FILE, {"server": server, "username": username,
-                             "origins": sorted(TRUSTED_ORIGINS), "icloud": TRUST_ICLOUD,
-                             "calendar_url": cal["url"], "calendar_name": cal["name"]})
-    if not old or old["calendar_url"] != cal["url"]:
-        try:
-            os.remove(STATE_FILE)
-        except OSError:
-            pass
+    finish_setup(old, {"server": server, "username": username,
+                       "origins": sorted(TRUSTED_ORIGINS), "icloud": TRUST_ICLOUD,
+                       "calendar_url": cal["url"], "calendar_name": cal["name"]}, cal["url"])
     print("\nConnected. Events go to \"%s\"." % cal["name"])
-    try:
-        subprocess.run(["omarchy-shell", "io.github.taatzone.events", "sync"], capture_output=True, timeout=10)
-    except (OSError, subprocess.TimeoutExpired):
-        pass
     return 0
 
 
 def cmd_disconnect():
     cfg = load_config()
+    if cfg and cfg["provider"] == "google":
+        secret = google_secret(cfg)
+        if secret:     # best effort: tell Google to forget the sign-in too
+            try:
+                google_api("POST", GOOGLE_REVOKE, form={"token": secret["refresh_token"]})
+            except DavError:
+                pass
     if cfg:
         password_clear(cfg["username"])
     for path in (CONFIG_FILE, STATE_FILE):
