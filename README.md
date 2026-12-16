@@ -34,7 +34,7 @@ The password goes into your desktop keyring (GNOME Keyring, through `secret-tool
 - It's **one way**: the bar's list is the source of truth. Adding or deleting an event here adds or deletes it in the calendar. Events you make on your phone stay in the calendar and aren't pulled into the bar, and events this widget didn't create are never touched.
 - An event is uploaded only when it is new or has changed, so an ordinary refresh doesn't go online at all. Hand edits to the events file and changes from other monitors' bars are synced the same way.
 - If the network is down, it says so in the panel and tries again every five minutes until it gets through. **Sync now** retries straight away.
-- The password is only sent over HTTPS, and only to the server you connected (for iCloud, `*.icloud.com`): a redirect or address anywhere else is refused. Requests have 20-second timeouts and a 5 MB limit on each answer. Calendar times are "floating", so a 09:30 meeting stays at 09:30 local time wherever you read it.
+- The password is only sent over HTTPS, and only to the exact address you connected (scheme, host and port). If a custom server redirects to another address, even another port or subdomain of the same host, setup asks before sending anything there, and sync refuses any address you didn't approve. For iCloud it goes only to Apple's CalDAV hosts (`caldav.icloud.com` and the `pNN-caldav.icloud.com` hosts accounts live on) on port 443. Requests have 20-second timeouts and a 5 MB limit on each answer. Calendar times are "floating", so a 09:30 meeting stays at 09:30 local time wherever you read it.
 
 To disconnect, which forgets the password and settings but leaves the events in the calendar:
 

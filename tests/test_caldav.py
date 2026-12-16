@@ -70,16 +70,30 @@ class Ics(unittest.TestCase):
         self.assertFalse(C.url_allowed("http://caldav.example.com/"))
         self.assertFalse(C.url_allowed("file:///etc/passwd"))
 
-    def test_password_only_goes_to_the_trusted_domain(self):
-        self.assertEqual(C.trusted_domain("https://caldav.icloud.com/"), "icloud.com")
-        self.assertEqual(C.trusted_domain("https://dav.example.org/"), "dav.example.org")
-        self.assertTrue(C.host_trusted("https://p42-caldav.icloud.com:443/1/calendars/", "icloud.com"))
-        self.assertFalse(C.host_trusted("https://evil-icloud.com/", "icloud.com"))
-        self.assertFalse(C.host_trusted("https://example.org/", "dav.example.org"))
-        C.TRUSTED = "icloud.com"
-        with self.assertRaises(C.DavError) as e:
-            C.request("PROPFIND", "https://attacker.example/", "u", "p")
-        self.assertIn("another server", e.exception.detail)
+    def test_password_only_goes_to_trusted_origins(self):
+        self.assertEqual(C.origin_of("https://Dav.Example.org/x"), "https://dav.example.org:443")
+        self.assertEqual(C.origin_of("http://127.0.0.1:5232/"), "http://127.0.0.1:5232")
+        custom = {"https://dav.example.org:443"}
+        self.assertTrue(C.origin_trusted("https://dav.example.org/cal/", custom, False))
+        self.assertTrue(C.origin_trusted("https://dav.example.org:443/cal/", custom, False))
+        for bad in ("https://dav.example.org:8443/", "https://evil.dav.example.org/", "https://example.org/",
+                    "http://dav.example.org/", "https://caldav.icloud.com/"):
+            self.assertFalse(C.origin_trusted(bad, custom, False), bad)
+
+    def test_icloud_trusts_only_apples_caldav_hosts_on_443(self):
+        for good in ("https://caldav.icloud.com/", "https://p42-caldav.icloud.com:443/1/calendars/"):
+            self.assertTrue(C.origin_trusted(good, set(), True), good)
+        for bad in ("https://p42-caldav.icloud.com:8443/", "http://p42-caldav.icloud.com/",
+                    "https://www.icloud.com/", "https://evil.p42-caldav.icloud.com/",
+                    "https://caldav.icloud.com.evil.example/", "https://evil-icloud.com/"):
+            self.assertFalse(C.origin_trusted(bad, set(), True), bad)
+
+    def test_request_refuses_untrusted_origins_before_sending(self):
+        C.TRUSTED_ORIGINS, C.TRUST_ICLOUD = {"https://dav.example.org:443"}, False
+        for url in ("https://dav.example.org:8443/", "https://sub.dav.example.org/"):
+            with self.assertRaises(C.DavError) as e:
+                C.request("PROPFIND", url, "u", "p")
+            self.assertEqual(e.exception.kind, "untrusted")
 
 
 if __name__ == "__main__":

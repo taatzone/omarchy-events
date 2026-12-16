@@ -97,9 +97,13 @@ def load_config():
     for key in ("calendar_url", "username", "calendar_name"):
         if not isinstance(cfg.get(key), str) or not cfg[key]:
             return None
-    if not isinstance(cfg.get("trusted"), str) or not cfg["trusted"]:
-        cfg["trusted"] = urllib.parse.urlsplit(cfg["calendar_url"]).hostname or ""
-    if not url_allowed(cfg["calendar_url"]) or not host_trusted(cfg["calendar_url"], cfg["trusted"]):
+    origins = cfg.get("origins")
+    if not isinstance(origins, list) or not all(isinstance(o, str) and origin_of(o) == o for o in origins):
+        return None
+    cfg["icloud"] = cfg.get("icloud") is True
+    if not origins and not cfg["icloud"]:
+        return None
+    if not url_allowed(cfg["calendar_url"]) or not origin_trusted(cfg["calendar_url"], set(origins), cfg["icloud"]):
         return None
     return cfg
 
@@ -114,17 +118,39 @@ def url_allowed(url):
     return parts.scheme == "http" and parts.hostname in ("localhost", "127.0.0.1", "::1")
 
 
-def trusted_domain(server):
-    """The hosts the password may be sent to: iCloud's own domain for iCloud
-    (its accounts live on pNN-caldav.icloud.com), else the server's host and
-    its subdomains."""
-    host = (urllib.parse.urlsplit(server).hostname or "").lower()
-    return "icloud.com" if host == "icloud.com" or host.endswith(".icloud.com") else host
+# Where the password may go. For a custom server, exactly the origins the
+# user typed or approved (scheme, host and port): a redirect or an address
+# from the server on any other origin, even another port or subdomain of the
+# same host, is refused unless the user says yes during setup. For iCloud,
+# Apple's own CalDAV hosts over HTTPS on port 443: caldav.icloud.com, and the
+# pNN-caldav.icloud.com hosts accounts are kept on.
+ICLOUD_HOST = re.compile(r"^(caldav|p[0-9]{1,3}-caldav)\.icloud\.com$")
 
 
-def host_trusted(url, trusted):
-    host = (urllib.parse.urlsplit(url).hostname or "").lower()
-    return bool(trusted) and (host == trusted or host.endswith("." + trusted))
+def origin_of(url):
+    """"scheme://host:port", lowercased, with the default port filled in; or None."""
+    try:
+        parts = urllib.parse.urlsplit(url)
+        port = parts.port
+    except ValueError:
+        return None
+    if parts.scheme not in ("https", "http") or not parts.hostname:
+        return None
+    host = parts.hostname.lower()
+    if ":" in host:
+        host = "[" + host + "]"
+    return "%s://%s:%d" % (parts.scheme, host, port or (443 if parts.scheme == "https" else 80))
+
+
+def origin_trusted(url, origins, icloud):
+    origin = origin_of(url)
+    if origin is None:
+        return False
+    if origin in origins:
+        return True
+    parts = urllib.parse.urlsplit(url)
+    return icloud and origin.startswith("https://") and origin.endswith(":443") \
+        and bool(ICLOUD_HOST.match(parts.hostname.lower()))
 
 
 # ---- Keyring
@@ -162,7 +188,7 @@ def password_clear(username):
 class DavError(Exception):
     def __init__(self, kind, detail=""):
         super().__init__(detail or kind)
-        self.kind = kind          # "auth", "network", "server", "notFound"
+        self.kind = kind          # "auth", "network", "server", "notFound", "untrusted"
         self.detail = detail
 
 
@@ -175,21 +201,22 @@ _opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=ssl.cr
                                       _NoRedirect())
 
 
-# Set once per run, from the server the user chose: see trusted_domain.
-TRUSTED = ""
+# Set once per run, from the configuration or setup: see origin_trusted.
+TRUSTED_ORIGINS = set()
+TRUST_ICLOUD = False
 
 
 def request(method, url, username, password, body=None, headers=None, depth=None):
-    """Returns (status, headers, body bytes). Follows up to 5 redirects. The
-    password is only ever sent over HTTPS (or to localhost) and only to the
-    trusted domain: an address or redirect anywhere else is refused."""
+    """Returns (status, headers, body bytes, final URL). Follows up to 5 redirects. The
+    password is only ever sent over HTTPS (or to localhost) and only to a
+    trusted origin: an address or redirect anywhere else raises
+    DavError("untrusted") before anything is sent."""
     token = base64.b64encode(("%s:%s" % (username, password)).encode("utf-8")).decode("ascii")
     for _ in range(6):
         if not url_allowed(url):
             raise DavError("server", "refusing a non-HTTPS address: %s" % url)
-        if not host_trusted(url, TRUSTED):
-            raise DavError("server", "refusing to send the password to another server: %s"
-                           % (urllib.parse.urlsplit(url).hostname or url))
+        if not origin_trusted(url, TRUSTED_ORIGINS, TRUST_ICLOUD):
+            raise DavError("untrusted", origin_of(url) or url)
         h = {"Authorization": "Basic " + token, "User-Agent": USER_AGENT}
         if body is not None and not (headers and "Content-Type" in headers):
             h["Content-Type"] = "application/xml; charset=utf-8"
@@ -217,7 +244,7 @@ def request(method, url, username, password, body=None, headers=None, depth=None
             continue
         if status == 401 or status == 403:
             raise DavError("auth", "the server refused the user name or password (HTTP %d)" % status)
-        return status, rh, data
+        return status, rh, data, url
     raise DavError("server", "too many redirects")
 
 
@@ -225,7 +252,7 @@ def propfind(url, username, password, props, depth):
     body = ('<?xml version="1.0" encoding="utf-8"?>'
             '<d:propfind xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:prop>%s</d:prop></d:propfind>'
             % props).encode("utf-8")
-    status, _, data = request("PROPFIND", url, username, password, body, depth=depth)
+    status, _, data, url = request("PROPFIND", url, username, password, body, depth=depth)
     if status == 404:
         raise DavError("notFound", url)
     if status != 207:
@@ -247,12 +274,13 @@ def propfind(url, username, password, props, depth):
 
 
 def first_href(results, path):
-    for _, prop in results:
+    """The first href under `path`, resolved against the URL that answered."""
+    for base, prop in results:
         el = prop.find(path, NS)
         if el is not None:
             href = el.findtext("d:href", default="", namespaces=NS).strip()
             if href:
-                return href
+                return urllib.parse.urljoin(base, href)
     return None
 
 
@@ -268,7 +296,7 @@ def discover(server, username, password):
         try:
             res = propfind(url, username, password, "<d:current-user-principal/>", 0)
         except DavError as e:
-            if e.kind in ("auth", "network"):
+            if e.kind in ("auth", "network", "untrusted"):
                 raise
             continue
         principal = first_href(res, "d:current-user-principal")
@@ -309,7 +337,7 @@ def make_calendar(home, name, username, password):
             '<d:displayname>%s</d:displayname>'
             '<c:supported-calendar-component-set><c:comp name="VEVENT"/></c:supported-calendar-component-set>'
             '</d:prop></d:set></c:mkcalendar>' % xml_escape(name)).encode("utf-8")
-    status, _, _ = request("MKCALENDAR", url, username, password, body)
+    status, _, _, _ = request("MKCALENDAR", url, username, password, body)
     if status not in (200, 201):
         raise DavError("server", "the server wouldn't create a calendar (HTTP %d)" % status)
     return url
@@ -496,8 +524,8 @@ def cmd_sync(events_path):
     if not cfg:
         emit(status="unconfigured")
         return 0
-    global TRUSTED
-    TRUSTED = cfg["trusted"]
+    global TRUSTED_ORIGINS, TRUST_ICLOUD
+    TRUSTED_ORIGINS, TRUST_ICLOUD = set(cfg["origins"]), cfg["icloud"]
     host = urllib.parse.urlsplit(cfg["calendar_url"]).hostname
     raw = read_json(events_path, None)
     if not isinstance(raw, list):
@@ -530,7 +558,7 @@ def cmd_sync(events_path):
             if isinstance(known.get(item["id"]), dict) and known[item["id"]].get("hash") == digest:
                 continue
             url = cfg["calendar_url"] + urllib.parse.quote(item["id"]) + ".ics"
-            status, _, _ = request("PUT", url, cfg["username"], password, ics_body(lines),
+            status, _, _, _ = request("PUT", url, cfg["username"], password, ics_body(lines),
                                    headers={"Content-Type": "text/calendar; charset=utf-8"})
             if status not in (200, 201, 204):
                 raise DavError("server", "saving %s answered HTTP %d" % (item["title"], status))
@@ -542,7 +570,7 @@ def cmd_sync(events_path):
                 del known[eid]
                 continue
             url = cfg["calendar_url"] + urllib.parse.quote(eid) + ".ics"
-            status, _, _ = request("DELETE", url, cfg["username"], password)
+            status, _, _, _ = request("DELETE", url, cfg["username"], password)
             if status not in (200, 202, 204, 404, 410):
                 raise DavError("server", "deleting an event answered HTTP %d" % status)
             del known[eid]
@@ -550,7 +578,9 @@ def cmd_sync(events_path):
             write_json(STATE_FILE, state)
     except DavError as e:
         write_json(STATE_FILE, state)
-        emit(status="error", error=e.kind if e.kind != "notFound" else "server", detail=e.detail,
+        detail = ("refused to send the password to %s, which setup didn't approve" % e.detail
+                  if e.kind == "untrusted" else e.detail)
+        emit(status="error", error=e.kind if e.kind in ("auth", "network") else "server", detail=detail,
              calendar=cfg["calendar_name"], server=host, pushed=pushed, deleted=deleted)
         return 0
 
@@ -595,14 +625,27 @@ def cmd_setup():
         print("A password is needed.")
         return 1
 
-    global TRUSTED
-    TRUSTED = trusted_domain(server)
+    global TRUSTED_ORIGINS, TRUST_ICLOUD
+    TRUST_ICLOUD = server == ICLOUD
+    TRUSTED_ORIGINS = set() if TRUST_ICLOUD else {origin_of(server)}
     print("\nLooking for your calendars...")
-    try:
-        home = discover(server, username, password)
-        cals = list_calendars(home, username, password)
-    except DavError as e:
-        print("Couldn't connect: %s" % (e.detail or e.kind))
+    for _ in range(4):
+        try:
+            home = discover(server, username, password)
+            cals = list_calendars(home, username, password)
+            break
+        except DavError as e:
+            if e.kind != "untrusted":
+                print("Couldn't connect: %s" % (e.detail or e.kind))
+                return 1
+            print("\nThe server is sending you on to %s," % e.detail)
+            print("which isn't the address you gave (%s)." % origin_of(server))
+            if ask("Send your user name and password there too? (y/N)", "n").lower() not in ("y", "yes"):
+                print("Nothing was sent there. Setup stopped.")
+                return 1
+            TRUSTED_ORIGINS.add(e.detail)
+    else:
+        print("The server kept sending you to other addresses. Setup stopped.")
         return 1
 
     print()
@@ -633,7 +676,8 @@ def cmd_setup():
     if not password_store(username, password):
         print("Couldn't save the password in the keyring (is gnome-keyring running?).")
         return 1
-    write_json(CONFIG_FILE, {"server": server, "username": username, "trusted": TRUSTED,
+    write_json(CONFIG_FILE, {"server": server, "username": username,
+                             "origins": sorted(TRUSTED_ORIGINS), "icloud": TRUST_ICLOUD,
                              "calendar_url": cal["url"], "calendar_name": cal["name"]})
     if not old or old["calendar_url"] != cal["url"]:
         try:
