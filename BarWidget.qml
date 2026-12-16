@@ -141,7 +141,11 @@ BarWidget {
       var error = ["auth", "network", "server", "events"].indexOf(parsed.error) >= 0 ? parsed.error : "server"
       root.sync = { status: status, error: status === "error" ? error : "",
                     detail: cleanField(parsed.detail, 160), calendar: cleanField(parsed.calendar, 60),
-                    server: cleanField(parsed.server, 80) }
+                    server: cleanField(parsed.server, 80),
+                    count: typeof parsed.count === "number" && parsed.count >= 0 && parsed.count <= 10000 ? Math.floor(parsed.count) : -1,
+                    pushed: typeof parsed.pushed === "number" && parsed.pushed >= 0 ? Math.floor(parsed.pushed) : 0,
+                    deleted: typeof parsed.deleted === "number" && parsed.deleted >= 0 ? Math.floor(parsed.deleted) : 0,
+                    at: status === "ok" ? new Date() : null }
     }
     if (root.sync.status === "error" && root.sync.error === "network") retry.restart(); else retry.stop()
     if (root.syncAgain) { root.syncAgain = false; root.requestSync() }
@@ -172,7 +176,12 @@ BarWidget {
     if (syncer.running && s.status !== "unconfigured") return strings.t("sync.running").arg(where || s.calendar)
     switch (s.status) {
     case "unconfigured": return strings.t("sync.unconfigured")
-    case "ok": return strings.t("sync.ok").arg(s.calendar).arg(where)
+    case "ok":
+      var line = strings.tn("sync.ok", s.count).arg(Commons.I18n.formatNumber(s.count)).arg(s.calendar).arg(where)
+        .arg(s.at ? root.timeText(s.at.getHours() * 60 + s.at.getMinutes()) : "")
+      if (s.pushed > 0 || s.deleted > 0)
+        line += " " + strings.t("sync.changed").arg(Commons.I18n.formatNumber(s.pushed)).arg(Commons.I18n.formatNumber(s.deleted))
+      return line
     case "error":
       if (s.error === "auth") return strings.t("sync.error.auth").arg(where)
       if (s.error === "network") return strings.t("sync.error.network").arg(where)
